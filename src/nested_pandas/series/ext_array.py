@@ -573,8 +573,9 @@ class NestedExtensionArray(ExtensionArray):
 
     # Adopted from ArrowExtensionArray
     def __getstate__(self):
+        """TODO: Implement this function"""
         state = self.__dict__.copy()
-        state["_chunked_array"] = self._chunked_array.combine_chunks()
+        state["_chunked_array"] = [chunk for chunk in self._chunked_array.iterchunks()]
         return state
 
     # Adopted from ArrowExtensionArray
