@@ -223,11 +223,6 @@ class NestedExtensionArray(ExtensionArray):
     def _from_sequence_of_strings(cls, strings, *, dtype=None, copy: bool = False) -> Self:  # type: ignore[name-defined] # noqa: F821
         return super()._from_sequence_of_strings(strings, dtype=dtype, copy=copy)
 
-    # We do not implement it. ArrowExtensionArray does not implement it for struct arrays
-    @classmethod
-    def _from_factorized(cls, values, original):
-        return super()._from_factorized(values, original)
-
     def __getitem__(self, item):
         item = check_array_indexer(self, item)
 
@@ -401,85 +396,6 @@ class NestedExtensionArray(ExtensionArray):
             **kwargs,
         )
 
-    def take(
-        self,
-        indices,
-        *,
-        allow_fill: bool = False,
-        fill_value: Any = None,
-    ) -> Self:  # type: ignore[name-defined] # noqa: F821
-        """
-        Take elements from an array.
-
-        Parameters
-        ----------
-        indices : sequence of int or one-dimensional np.ndarray of int
-            Indices to be taken.
-        allow_fill : bool, default False
-            How to handle negative values in `indices`.
-
-            * False: negative values in `indices` indicate positional indices
-              from the right (the default). This is similar to
-              :func:`numpy.take`.
-
-            * True: negative values in `indices` indicate
-              missing values. These values are set to `fill_value`. Any other
-              negative values raise a ``ValueError``.
-
-        fill_value : any, optional
-            Fill value to use for NA-indices when `allow_fill` is True.
-            This may be ``None``, in which case pd.NA is used.
-
-        Returns
-        -------
-        NestedExtensionArray
-
-        Raises
-        ------
-        IndexError
-            When the indices are out of bounds for the array.
-        ValueError
-            When `indices` contains negative values other than ``-1``
-            and `allow_fill` is True.
-        """
-        # Massively adopted from ArrowExtensionArray
-
-        indices_array = np.asanyarray(indices)
-
-        if len(self._chunked_array) == 0 and (indices_array >= 0).any():
-            raise IndexError("cannot do a non-empty take from empty array")
-        if indices_array.size > 0 and indices_array.max() >= len(self._chunked_array):
-            raise IndexError("out of bounds value in 'indices'.")
-
-        if allow_fill:
-            fill_value = self._box_pa_scalar(fill_value, pa_type=self._pyarrow_dtype)
-
-            fill_mask = indices_array < 0
-            if not fill_mask.any():
-                # Nothing to fill
-                return type(self)(self._chunked_array.take(indices))
-            validate_indices(indices_array, len(self._chunked_array))
-            indices_array = pa.array(indices_array, mask=fill_mask)
-
-            result = self._chunked_array.take(indices_array)
-            if not pa.compute.is_null(fill_value).as_py():
-                result = pa.compute.if_else(fill_mask, fill_value, result)
-            return type(self)(result)
-
-        if (indices_array < 0).any():
-            # Don't modify in-place
-            indices_array = np.copy(indices_array)
-            indices_array[indices_array < 0] += len(self._chunked_array)
-        return type(self)(self._chunked_array.take(indices_array))
-
-    def copy(self) -> Self:  # type: ignore[name-defined] # noqa: F821
-        """Return a copy of the extension array.
-
-        This implementation returns a shallow copy of the extension array,
-        because the underlying PyArrow array is immutable.
-        """
-        return type(self)(self._chunked_array, validate=False)
-
     def _formatter(self, boxed: bool = False) -> Callable[[Any], str | None]:
         if boxed:
 
@@ -582,21 +498,6 @@ class NestedExtensionArray(ExtensionArray):
         state["_chunked_array"] = pa.chunked_array(state["_chunked_array"])
         self.__dict__.update(state)
 
-    # End of Additional magic methods #
-
-    @classmethod
-    def _box_pa_scalar(cls, value, *, pa_type: pa.DataType | None) -> pa.Scalar:
-        """Convert a value to a PyArrow scalar with the specified type."""
-        if isinstance(value, pa.Scalar):
-            if pa_type is None:
-                return value
-            return value.cast(pa_type)
-        if value is pd.NA or value is None:
-            return pa.scalar(None, type=pa_type, from_pandas=True)
-        if isinstance(value, pd.DataFrame):
-            return convert_df_to_pa_scalar(value, pa_type=pa_type)
-        return pa.scalar(value, type=pa_type, from_pandas=True)
-
     @classmethod
     def _box_pa_array(cls, value, *, pa_type: pa.DataType | None) -> pa.Array | pa.ChunkedArray:
         """Convert a value to a PyArrow array with the specified type."""
@@ -646,16 +547,6 @@ class NestedExtensionArray(ExtensionArray):
     _chunked_array: pa.ChunkedArray
     _dtype: NestedDtype
 
-    def __init__(self, values: pa.Array | pa.ChunkedArray, *, validate: bool = True) -> None:
-        if isinstance(values, pa.Array):
-            values = pa.chunked_array([values])
-
-        if validate:
-            self._validate(values)
-
-        self._chunked_array = values
-        self._dtype = NestedDtype(values.type)
-
     @classmethod
     def from_sequence(cls, scalars, *, dtype: NestedDtype | pd.ArrowDtype | pa.DataType = None) -> Self:  # type: ignore[name-defined] # noqa: F821
         """Construct a NestedExtensionArray from a sequence of items
@@ -685,30 +576,6 @@ class NestedExtensionArray(ExtensionArray):
     def chunked_array(self) -> pa.ChunkedArray:
         """The underlying PyArrow ChunkedArray"""
         return self._chunked_array
-
-    @staticmethod
-    def _validate(array: pa.ChunkedArray) -> None:
-        """Raises ValueError if the input array is not a struct array with all fields being
-        list arrays of the same lengths.
-        """
-        for chunk in array.iterchunks():
-            if not pa.types.is_struct(chunk.type):
-                raise ValueError(f"Expected a StructArray, got {chunk.type}")
-            struct_array = cast(pa.StructArray, chunk)
-
-            first_list_array: pa.ListArray | None = None
-            for field in struct_array.type:
-                inner_array = struct_array.field(field.name)
-                if not is_pa_type_a_list(inner_array.type):
-                    raise ValueError(f"Expected a ListArray, got {inner_array.type}")
-                list_array = cast(pa.ListArray, inner_array)
-
-                if first_list_array is None:
-                    first_list_array = list_array
-                    continue
-                # compare offsets from the first list array with the current one
-                if not first_list_array.offsets.equals(list_array.offsets):
-                    raise ValueError("Offsets of all ListArrays must be the same")
 
     @classmethod
     def from_arrow_ext_array(cls, array: ArrowExtensionArray) -> Self:  # type: ignore[name-defined] # noqa: F821
